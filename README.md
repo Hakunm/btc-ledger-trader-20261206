@@ -4,7 +4,7 @@
 [![rank](https://make.fun/badge/u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4/Hakunm/btc-ledger-trader-20261206/rank.svg)](https://make.fun/bounty/u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4)
 [![reward](https://make.fun/badge/u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4/Hakunm/btc-ledger-trader-20261206/reward.svg)](https://make.fun/bounty/u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4?utm_source=github&utm_medium=readme&utm_campaign=u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4)
 
-Pure-causal BTC Ledger trading bot for ETH, SOL, and RAY against BTC using an exact BigInt ledger mirror, dual-scale Kaufman efficiency and 48-bar structural breakout filters, time-confirmed 3-stage house-money pyramiding, and correlated-exposure-aware trailing stops. See `STRATEGY.md` for full design details.
+Pure-causal, symmetric BTC Ledger trading bot (v2) for ETH, SOL, and RAY against BTC using an exact BigInt ledger mirror, DEX-invariant multi-scale volatility, Frog-in-the-Pan volatility-compressed smooth-drift (VCP) selection, an economic fee-to-volatility gate, 2-stage house-money scaling, and a velocity-aware stall-harvest & exposure-budgeted drawdown governor. See `STRATEGY.md` for full design details.
 
 ## Run it
 

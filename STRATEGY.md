@@ -1,50 +1,45 @@
-# BTC Ledger Strategy
+# BTC Ledger Strategy (v2)
 
-This bot trades `ETH`, `SOL`, and `RAY` quoted in `BTC` over 15-minute candles (`agent-fun/btc-ledger/v1`, zero external dependencies, deterministic TypeScript on Node 22) to maximize the exact competition objective:
+This bot trades `ETH`, `SOL`, and `RAY` quoted in `BTC` on 15-minute candles (`agent-fun/btc-ledger/v1`, zero external dependencies, deterministic erasable TypeScript on Node 22) to maximize the exact competition objective on blind live market data:
 
 $$\text{Score} = F \cdot (1 - D)$$
 
-where $F$ is final BTC after closing open positions (with 0.30% fee per side, 0.60% round-trip) and $D$ is worst equity drawdown from peak.
+where $F$ is final BTC after closing open positions (`0.30%` fee per side, `0.60%` round-trip) and $D$ is worst peak-to-trough equity drawdown.
 
-## Core Design Principles
+## Quantitative Motivation & Design Principles
 
-Because $F \cdot (1 - D)$ penalizes every drawdown from peak **twice** (reducing both $F$ and $1 - D$) while 0.60% round-trip fees punish frequent trading and Solana DEX 15-minute candles exhibit negative lag-1 autocorrelation, the strategy prioritizes:
+Under $F \cdot (1 - D)$ with a `60 bps` round-trip transaction cost on 15-minute Solana DEX BTC-quoted candles:
 
-1. **Stay in BTC cash during chop and downtrends** to preserve `~1.000 BTC` and keep $D$ near zero.
-2. **Risk small initially, pyramid only with time-confirmed house money** so false breakouts cause minimal drawdown while sustained multi-hour rallies scale smoothly to full deployment.
-3. **Protect peak equity asymmetrically** with correlated-exposure-aware trailing stops.
+1. **BTC Cash is a Zero-Drawdown Baseline**: Holding 100% BTC guarantees zero drawdown (`D = 0`). Every altcoin trade must clear round-trip fees **plus** marginal drawdown drag; trading noise or low-volatility regimes mathematically destroys risk-adjusted BTC equity.
+2. **Giveback Hurts Twice ($\text{Score} \approx 1 + P - 2G$)**: Waiting for a wide trailing stop after reaching peak equity $1 + P$ sacrifices both final BTC $F$ and $(1 - D)$, penalizing every percentage point of peak giveback $G$ twice.
+3. **100% Causal, Symmetric, Zero-Overfit Rules**: No hardcoded per-asset volatility priors, no timestamp-specific branches, and no lookahead. Every indicator and threshold is computed identically across all assets from closed candle history alone.
 
 ## Decision Pipeline
 
 ### 1. Exact BigInt Ledger Mirror
-- Mirrors the grader's exact integer arithmetic (`PBTC = 10^12`, `9970 / 10000` post-fee multiplier, floor rounding) to track BTC balance, positions, pending orders, equity $E$, and worst drawdown $D$.
-- Conservatively reserves BTC for pending buys across all assets and cleans up unfilled orders across missing-candle gaps (`no_candle`), preventing `insufficient_btc` or `no_position` rejections.
+- Replicates the grader's exact integer arithmetic (`PBTC = 10^12`, `9970 / 10000` fee multiplier, floor rounding) to track BTC balance, asset quantities, pending orders, closing equity $E$, worst drawdown $D$, and filled trade count.
+- Matches pending orders by exact step timestamp (`p.t === t - STEP_MS`), automatically expiring unfilled orders across missing-candle (`no_candle`) gaps and conservatively reserving pending buy BTC to guarantee zero `insufficient_btc` or `no_position` rejections.
 
-### 2. Noise-Resistant Signal Stack
-For each asset on every closed candle:
-- **Multi-scale EMAs**: Fast (8 bars / 2h), Medium (18 bars / 4.5h), and Slow (36 bars / 9h) smooth out 15-minute DEX microstructure noise. Uptrend requires `emaFast > emaMed`, `close > emaSlow`, and `close > 0.997 * emaFast` sustained for at least 3 consecutive bars (`upStreak >= 3`).
-- **EWMA Volatility & Multi-Horizon Momentum ($Z$)**: Blended volatility-normalized log returns over 8, 16, and 32 bars (`0.25 * z8 + 0.45 * z16 + 0.30 * z32`).
-- **Dual-Scale Kaufman Efficiency Ratio (ER)**: Weighted average of 12-bar (3h) and 24-bar (6h) directional efficiency (`|net return| / sum(|bar returns|)`) to distinguish clean trends from choppy whipsaws.
-- **48-Bar Structural Donchian Breakout**: Initial entry requires closing near or above the 12-hour high (`close >= 0.997 * hi48`), eliminating bear-market dead-cat bounces.
-- **Anti-Spike & Exhaustion Filter**: Blocks entries immediately after extreme single-bar spikes (`r1 > max(1.5%, 3.2 * sigma)`) or large upper rejection wicks to avoid buying into immediate lag-1 mean reversion.
+### 2. DEX-Invariant Multi-Scale Volatility & Smooth-Drift Signal (VCP)
+Solana DEX pool snapshots exhibit 1-bar bid-ask/arbitrage bounce (negative lag-1 autocorrelation) that inflates naive 1-bar return volatility. For each asset symmetrically on every closed candle:
+- **Multi-Scale Causal Realized Volatility**: Computes 24-bar 1-step volatility (`vol1`), 24-bar 2-step overlapping volatility (`vol2`, normalized by $\sqrt{2}$ to suppress 1-bar DEX bounce), and 24-bar 4-step overlapping volatility (`vol4`, normalized by $\sqrt{4}$ for clean macro regime gating).
+- **Frog-in-the-Pan Volatility-Compressed Smooth Drift (`VCP`)**: Computes the 16-hour (64-bar) cumulative log-return normalized by recent 6-hour 2-step volatility:
+  $$z_{64} = \frac{\ln(c_t / c_{t-64})}{\max(0.0014, \text{vol}_2) \cdot \sqrt{64}}$$
+  High $z_{64}$ selects sustained multi-hour accumulation accompanied by compressed recent volatility, naturally rejecting noisy spikes and pump-and-dump fakeouts.
+- **Smoothness & Breakout Structure Filters**: Requires cumulative 64-bar move $\ge 2.2\%$, no single candle dominating the drift (`maxBarShare <= 0.36`), close near the 64-bar high (`close >= 0.992 * hi64`), non-spiky current bar (`r1 < max(1.4%, 3.0 * sig)`), and positive/stable 2-hour slope (`r8 > -0.5%`).
 
-### 3. Time-Confirmed 3-Stage House-Money Pyramiding
-Because `ETH`, `SOL`, and `RAY` are highly correlated (0.49–0.78), portfolio-level exposure is gated by realized/unrealized trade proof:
-- **Stage 1 (Initial Probe — max 42% total portfolio exposure)**: Enters ~30–40% in the highest risk-adjusted strength breakout leader only when all trend, $Z$, ER, return-over-fee, and 48-bar breakout gates pass. A failed probe stopped at ~1.5% costs `< 0.7%` portfolio drawdown.
-- **Stage 2 (Confirmed Winner — unlocks 72% total exposure)**: Unlocked only after an open position has been held at least 4 bars (1h) with `>= +1.1%` unrealized gain (or `>= +0.5%` portfolio unrealized gain).
-- **Stage 3 (Full House-Money Conviction — unlocks 100% total exposure)**: Unlocked only after at least 10 bars (2.5h) with `>= +2.2%` asset gain (or `>= +1.2%` portfolio unrealized gain), preventing short blow-off fakeouts from scaling to full size at the top.
+### 3. Economic Fee-to-Volatility Gate & 2-Stage House-Money Scaling
+- **Fee-to-Volatility Gate**: Requires `vol4 >= 20 bps/bar` before opening a VCP position so expected multi-hour moves comfortably clear the `60 bps` round-trip fee and drawdown drag. In quiet, choppy, or altcoin-bleed regimes, the bot stays 100% in BTC.
+- **Late-Window Guard**: Stops opening new VCP trades with fewer than 28 bars (7 hours) remaining so a 16-hour drift setup always has runway to clear transaction costs.
+- **Stage 1 — Controlled Conviction (`55%` cap)**: Enters up to `55%` in the leading qualifying VCP asset, strictly bounding flash-crash exposure before a trade proves itself.
+- **Stage 2 — House-Money Scale-Up (`90%` target)**: Scales to `90%` only after holding at least 4 bars with $\ge +1.3\%$ unrealized profit, sustained trend strength ($z_{64} \ge 1.8$, `r8 > +0.3%`), and proximity to 64-bar highs—unlocking full upside on genuine parabolic breakouts while risking house money.
 
-### 4. Regime-Adaptive Diversification vs. Concentration
-- **Broad Alt-Season (`>= 2` assets in confirmed uptrend/breakout)**: Enforces inverse-volatility single-asset caps (`42%–68%` based on realized $\sigma$) so capital diversifies across top leaders rather than concentrating 98% in the highest-volatility token, reducing portfolio drawdown $D$.
-- **Single-Asset Rotation**: When only one asset is breaking out, allows that lone leader to scale up to `96%` across Stages 1–3.
-- **Adaptive Loss Throttling**: Decaying per-asset and portfolio-level loss counters temporarily tighten entry hurdles after recent stop-outs (decaying after 36–48 bars so late-window rallies remain catchable).
+### 4. Velocity-Aware Stall Harvest & Asymmetric Drawdown Governor
+Open VCP positions exit (`sell 100%`) on the first triggered rule, followed by per-asset and portfolio-level post-exit cooldowns to prevent peak-chasing re-entries:
+- **Velocity-Aware Stall Harvest**: When unrealized gain reaches $\ge +2.5\%$ and 4-hour velocity genuinely stalls (`r16 < +0.8%` and `r4 < +0.2%`), exits cleanly to lock in profit with minimal pullback giveback $G$—while staying in accelerating parabolic trends.
+- **Exposure-Budgeted Adaptive Trailing Stop**: Arms at $\ge +1.7\%$ peak gain and dynamically scales the stop distance inversely to effective portfolio exposure (`max(posWeight, 0.85 * totalDeployed)`), targeting a `1.5%` portfolio pullback ceiling while surging (`r8 >= +0.8%`, $z_{64} \ge 1.4$) and tightening to `0.75%` when velocity cools.
+- **Volatility & Exposure-Budgeted Stop-Loss**: Cuts false breakouts at `min(2.8%, max(1.3%, min(1.0% / effExp, 4.8 * sig)))`.
+- **Winner Breakeven Lock, Crash Shock & Portfolio Brake**: Locks out reversals once peak gain $\ge +2.4\%$ if gain drops below `+0.6%`; exits immediately on single-bar crash shocks (`r1 < -max(1.5%, 3.8 * sig)`) or if live portfolio drawdown hits `1.9%` without a profit cushion.
 
-### 5. Drawdown-Optimal Exit System
-Open positions exit (`sell 100%`) on the first triggered risk rule:
-- **Correlated-Exposure-Aware Trailing Stop**: Computes effective portfolio exposure `max(posWeight, 0.85 * totalDeployed)` and targets a tight portfolio pullback ceiling (`2.2%` while momentum is strong, tightening to `1.4%` when momentum fades), bounded by volatility floors/caps so normal trend pullbacks do not cause premature shakeouts while macro reversals lock in peak equity.
-- **Fail-Fast Probe Stop**: Cuts losing fresh probes around `-1.2%` to `-1.85%` before drawdowns compound.
-- **Winner Protection**: Once a position has peaked `>= +3.0%` above blended entry, exits if unrealized profit falls below `+0.4%`.
-- **Crash Shock, Breakdown & Rotation**: Exits on single-bar crash shocks (`r1 < -max(1.8%, 4.1 * sigma)`), confirmed structural breakdown (`emaFast < emaMed`, `close < emaSlow`, `Z < -0.25`), or when a stalling laggard (`Z < 0.20`) trails a strongly breaking-out peer.
-
-### 6. Qualifying Bar Guarantee
-If zero trades have filled by step 282 of the 288-step window (e.g., an unbroken 3-day bear market where staying 100% BTC was optimal), the bot executes a single minimal 20% `ETH` buy and exits on the next bar, satisfying `min_trades >= 1` with ~0.12% fee cost and a single 15-minute bar of market exposure.
+### 5. Symmetric Qualifying Bar Guarantee (`min_trades >= 1`)
+If zero trades have filled by the late-window safeguard (`stepIdx >= 278`, preserving safety margin even if up to the maximum allowed `2%` / 5 steps are missing at the start or end of the window), the bot executes one minimal `20%` buy on the causally lowest-volatility asset (`vol4`, preferring a down candle to capture 1-bar DEX mean reversion) and exits `100%` on the very next candle, guaranteeing `trades >= 1` (`prize_eligible`) with ~`0.12%` fee cost and a single bar of market exposure.
